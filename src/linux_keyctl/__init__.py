@@ -33,7 +33,7 @@ import typing as _typing
 
 from . import _syscall as _sys
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 # Special keyring IDs.
 KEY_SPEC_THREAD_KEYRING = -1
@@ -587,6 +587,53 @@ def session_to_parent() -> int:
     return _sys.keyctl(_sys.KEYCTL_SESSION_TO_PARENT)
 
 
+def get_keyring_id(key_id: int, create: bool = False) -> int:
+    """Return the serial number of a special keyring or a key.
+
+    A ``KEY_SPEC_*`` value names a keyring relative to the caller:
+    ``KEY_SPEC_SESSION_KEYRING`` is whatever session keyring the caller
+    has now. This returns that keyring's serial, which stays valid
+    when the caller's keyrings change, can be compared with serials
+    from other calls and means the same in another process. An
+    ordinary serial is returned unchanged if the key exists.
+
+    With ``create`` true, a missing thread or process keyring is
+    created. For ``KEY_SPEC_SESSION_KEYRING``, ``create`` true makes the
+    calling process join a new anonymous session keyring if its session
+    keyring is the user-session keyring (the kernel's fallback when a
+    process has no session keyring of its own), replacing it as
+    :func:`join_session_keyring` would. The user and user-session
+    keyrings are always created if needed.
+
+    .. versionadded:: 1.2.0
+
+    Args:
+        key_id: A ``KEY_SPEC_*`` constant or a key ID.
+        create: Create the keyring if it does not exist. Any ``int``
+            is accepted; nonzero means true.
+
+    Returns:
+        The serial number.
+
+    Raises:
+        TypeError: ``create`` is not a ``bool`` or ``int``.
+        OSError: ``ENOKEY`` if the key does not exist, or the thread or
+            process keyring does not exist and ``create`` is false
+            (also for ``KEY_SPEC_REQKEY_AUTH_KEY`` and
+            ``KEY_SPEC_REQUESTOR_KEYRING`` outside a request-key
+            upcall); ``EINVAL`` for ``0``, ``KEY_SPEC_GROUP_KEYRING``
+            or an unknown negative ID; ``EACCES`` without SEARCH
+            permission; ``EKEYREVOKED`` or ``EKEYEXPIRED``.
+    """
+    if not isinstance(create, int):
+        raise TypeError("create: expected bool or int")
+    return _sys.keyctl(
+        _sys.KEYCTL_GET_KEYRING_ID,
+        _int("key_id", key_id),
+        1 if create else 0,
+    )
+
+
 __all__ = [
     "__version__",
     "KEY_SPEC_THREAD_KEYRING",
@@ -658,4 +705,5 @@ __all__ = [
     "move_key",
     "new_keyring",
     "list_keyring",
+    "get_keyring_id",
 ]

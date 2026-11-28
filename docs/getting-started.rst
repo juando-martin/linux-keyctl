@@ -36,7 +36,8 @@ Store a secret in the session keyring, read it back, and revoke it::
 
 Descriptions, key types and payloads are ``bytes``; passing ``str`` raises
 ``TypeError``. Keys are identified by ``int`` serial numbers, and the
-``KEY_SPEC_*`` constants name the calling process's special keyrings.
+``KEY_SPEC_*`` constants name the calling process's special keyrings;
+:func:`~linux_keyctl.get_keyring_id` returns their real serial numbers.
 
 Errors
 ------

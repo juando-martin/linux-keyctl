@@ -93,6 +93,12 @@ Secrets and side effects
   session keyring; :func:`~linux_keyctl.session_to_parent` changes the
   *parent's*. Do not call either from a library on behalf of a caller that
   did not ask for it.
+* :func:`~linux_keyctl.get_keyring_id` with ``create=True`` can change the
+  caller's keyrings too: it creates a missing thread or process keyring,
+  and for ``KEY_SPEC_SESSION_KEYRING`` it *replaces* a session keyring
+  that is the user-session keyring with a new anonymous one. Without
+  ``create`` it only looks up; that is enough to get a serial for a
+  keyring that already exists.
 
 Kernel behaviour to plan for
 ----------------------------
@@ -108,6 +114,12 @@ Kernel behaviour to plan for
   :func:`~linux_keyctl.invalidate` frees a key at once.
 * **Sharing with services.** A service sees the caller's keys only if it
   shares the session or user keyring and has the matching permissions.
+* **Special IDs are relative.** ``KEY_SPEC_SESSION_KEYRING`` and the other
+  ``KEY_SPEC_*`` values mean "the caller's keyring of that kind", resolved
+  on every call. Use :func:`~linux_keyctl.get_keyring_id` (added in 1.2.0)
+  for the real serial: to compare it with serials from
+  :func:`~linux_keyctl.list_keyring` or :func:`~linux_keyctl.search`, or
+  to hand it to another process.
 
 Testing a client
 ----------------

@@ -13,6 +13,7 @@ import os
 import struct
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from unittest import mock
@@ -22,6 +23,7 @@ from linux_keyctl import _syscall
 
 SESSION = keyctl.KEY_SPEC_SESSION_KEYRING
 USER = keyctl.KEY_SPEC_USER_KEYRING
+THREAD = keyctl.KEY_SPEC_THREAD_KEYRING
 
 
 def setUpModule():
@@ -129,6 +131,7 @@ class NamespaceTest(unittest.TestCase):
             "move_key",
             "new_keyring",
             "list_keyring",
+            "get_keyring_id",
         }
         | {
             f"KEY_REQKEY_DEFL_{n}"
@@ -174,7 +177,7 @@ class NamespaceTest(unittest.TestCase):
         self.assertEqual(public, self.EXPECTED - {"__version__"})
 
     def test_version(self):
-        self.assertEqual(keyctl.__version__, "1.1.0")
+        self.assertEqual(keyctl.__version__, "1.2.0")
 
     def test_no_keyctl_module_shipped(self):
         src = os.path.join(os.path.dirname(__file__), "..", "src")
@@ -293,6 +296,7 @@ class SignatureTest(unittest.TestCase):
         "move_key": "(key_id, from_keyring, to_keyring, flags=0)",
         "join_session_keyring": "(name=None)",
         "session_to_parent": "()",
+        "get_keyring_id": "(key_id, create=False)",
     }
 
     def test_signatures(self):
@@ -381,6 +385,7 @@ class ValidationTest(KeyringTest):
                 (keyctl.search, (SESSION, b"d", bad)),
                 (keyctl.move_key, (1, SESSION, bad)),
                 (keyctl.set_perm, (bad, 0)),
+                (keyctl.get_keyring_id, (bad,)),
             ]:
                 with self.subTest(func=func.__name__, value=bad):
                     with self.assertRaises(OverflowError):
@@ -398,6 +403,20 @@ class ValidationTest(KeyringTest):
                 keyctl.set_timeout(key, bad)
         self.assertEqual(keyctl.set_timeout(key, 2**32 - 1), 0)
         self.assertEqual(keyctl.set_timeout(key, 0), 0)
+
+    def test_get_keyring_id_create_flag(self):
+        for bad in ("yes", None, 1.0, b"\x01"):
+            with self.subTest(create=bad):
+                with self.assertRaises(TypeError):
+                    keyctl.get_keyring_id(SESSION, bad)
+        cases = [(False, 0), (True, 1), (0, 0), (7, 1), (2**64, 1)]
+        with mock.patch.object(_syscall, "keyctl", return_value=5) as call:
+            for create, passed in cases:
+                with self.subTest(create=create):
+                    self.assertEqual(keyctl.get_keyring_id(SESSION, create), 5)
+                    call.assert_called_with(
+                        _syscall.KEYCTL_GET_KEYRING_ID, SESSION, passed
+                    )
 
     def test_non_int_id(self):
         with self.assertRaises(TypeError):
@@ -698,6 +717,112 @@ class OtherOperationsTest(KeyringTest):
         call.assert_called_once_with(_syscall.KEYCTL_SESSION_TO_PARENT)
 
 
+class GetKeyringIdTest(KeyringTest):
+    def test_session_keyring(self):
+        serial = keyctl.get_keyring_id(SESSION)
+        self.assertGreater(serial, 0)
+        self.assertEqual(keyctl.get_keyring_id(SESSION, True), serial)
+        self.assertEqual(keyctl.key_info(serial).description, b"_ses")
+        key = self.add(b"lk-gkid-session")
+        self.assertIn(key, list(keyctl.list_keyring(serial)))
+
+    def test_user_keyrings(self):
+        uid = os.getuid()
+        for spec, name in (
+            (USER, f"_uid.{uid}"),
+            (keyctl.KEY_SPEC_USER_SESSION_KEYRING, f"_uid_ses.{uid}"),
+        ):
+            with self.subTest(name=name):
+                info = keyctl.key_info(keyctl.get_keyring_id(spec))
+                self.assertEqual(info.key_type, keyctl.KEY_TYPE_KEYRING)
+                self.assertEqual(info.description, name.encode())
+
+    def test_ordinary_serial_unchanged(self):
+        for serial in (self.add(b"lk-gkid-key"), self.ring(b"lk-gkid-ring")):
+            self.assertEqual(keyctl.get_keyring_id(serial), serial)
+            self.assertEqual(keyctl.get_keyring_id(serial, True), serial)
+
+    def test_thread_keyring_created_on_request(self):
+        # A new thread has no thread keyring; the one created here is
+        # destroyed with the thread.
+        outcome = {}
+
+        def run():
+            try:
+                keyctl.get_keyring_id(THREAD)
+            except OSError as exc:
+                outcome["missing"] = exc.errno
+            outcome["created"] = keyctl.get_keyring_id(THREAD, True)
+            outcome["again"] = keyctl.get_keyring_id(THREAD)
+            outcome["info"] = keyctl.key_info(outcome["created"])
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        thread.join()
+        self.assertEqual(outcome.get("missing"), errno.ENOKEY)
+        self.assertGreater(outcome["created"], 0)
+        self.assertEqual(outcome["again"], outcome["created"])
+        self.assertEqual(outcome["info"].description, b"_tid")
+
+    def test_create_replaces_user_session_as_session(self):
+        # Runs in a child process: it changes the session keyring.
+        code = (
+            "import os, linux_keyctl as k\n"
+            "S = k.KEY_SPEC_SESSION_KEYRING\n"
+            "us = k.get_keyring_id(k.KEY_SPEC_USER_SESSION_KEYRING)\n"
+            "name = f'_uid_ses.{os.getuid()}'.encode()\n"
+            "if k.join_session_keyring(name) != us:\n"
+            "    raise SystemExit(3)\n"
+            "assert k.get_keyring_id(S) == us\n"
+            "new = k.get_keyring_id(S, True)\n"
+            "assert new != us, new\n"
+            "assert k.key_info(new).description == b'_ses'\n"
+            "assert k.get_keyring_id(S) == new\n"
+        )
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode == 3:
+            self.skipTest("cannot join the user-session keyring by name")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_errors(self):
+        for bad in (0, keyctl.KEY_SPEC_GROUP_KEYRING, -9):
+            self.assertErrno(errno.EINVAL, keyctl.get_keyring_id, bad)
+        # Only available inside a request-key upcall.
+        for spec in (
+            keyctl.KEY_SPEC_REQKEY_AUTH_KEY,
+            keyctl.KEY_SPEC_REQUESTOR_KEYRING,
+        ):
+            self.assertErrno(errno.ENOKEY, keyctl.get_keyring_id, spec)
+        missing = self.missing_serial()
+        self.assertErrno(errno.ENOKEY, keyctl.get_keyring_id, missing, True)
+        revoked = self.add(b"lk-gkid-revoked")
+        keyctl.revoke(revoked)
+        self.assertErrno(errno.EKEYREVOKED, keyctl.get_keyring_id, revoked)
+
+    def test_needs_search_permission(self):
+        # Without POS_SEARCH the key is no longer possessed and the
+        # KEY_USR_* bits apply; USR_SETATTR lets the test restore it.
+        key = self.add(b"lk-gkid-nosearch")
+        keyctl.set_perm(
+            key,
+            (keyctl.KEY_POS_ALL & ~keyctl.KEY_POS_SEARCH)
+            | keyctl.KEY_USR_VIEW
+            | keyctl.KEY_USR_SETATTR,
+        )
+        exc = self.assertErrno(errno.EACCES, keyctl.get_keyring_id, key)
+        self.assertIsInstance(exc, PermissionError)
+        keyctl.set_perm(key, keyctl.KEY_POS_SEARCH | keyctl.KEY_POS_SETATTR)
+        self.assertEqual(keyctl.get_keyring_id(key), key)
+        # Restore every bit so tearDown can invalidate the key.
+        keyctl.set_perm(key, keyctl.KEY_POS_ALL)
+
+
 # --- buffer protocol and backend ---
 
 
@@ -766,6 +891,7 @@ class BackendTest(unittest.TestCase):
                 (keyctl.add_key, (b"d", b"v", SESSION)),
                 (keyctl.request_key, (b"d",)),
                 (keyctl.session_to_parent, ()),
+                (keyctl.get_keyring_id, (SESSION,)),
             ]:
                 with self.assertRaises(OSError) as ctx:
                     func(*args)

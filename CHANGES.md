@@ -1,5 +1,14 @@
 # Changes
 
+## 1.2.0
+
+- New `get_keyring_id(key_id, create=False)` (`KEYCTL_GET_KEYRING_ID`):
+  returns the real serial of a `KEY_SPEC_*` special keyring, or an
+  existing key's own serial. `create` accepts any `int`, `bool` included,
+  and is passed to the kernel as `0` or `1`. With `create=True` the kernel
+  may create the caller's thread or process keyring, or replace a session
+  keyring that is the user-session keyring with a new anonymous one.
+
 ## 1.1.0
 
 First release.

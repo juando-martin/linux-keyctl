@@ -48,3 +48,5 @@ kernel cannot reproduce on demand, such as data growing between two reads
 or an unsupported architecture, are tested with replaced backends or in a
 subprocess. ``session_to_parent`` is only tested with a replaced backend,
 because a real call would change the test runner's session keyring.
+``get_keyring_id`` creates its thread keyring in a separate thread, and
+replaces a session keyring only in a subprocess, for the same reason.

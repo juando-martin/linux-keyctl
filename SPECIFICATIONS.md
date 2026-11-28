@@ -1,7 +1,7 @@
 # linux-keyctl — API Specification
 
 This document specifies the public interface of `linux-keyctl` (import name
-`linux_keyctl`), version **1.1.0**, precisely enough to implement it and to
+`linux_keyctl`), version **1.2.0**, precisely enough to implement it and to
 write API-compatible test doubles. `linux-keyctl` is a pure-syscall
 implementation (§7.4).
 
@@ -165,6 +165,7 @@ KeyInfo
 add_key  link  unlink  read_key  update_key  search  clear  describe_key
 key_info  set_perm  set_timeout  revoke  invalidate  session_to_parent
 join_session_keyring  request_key  move_key  new_keyring  list_keyring
+get_keyring_id
 ```
 
 Requirements:
@@ -176,7 +177,8 @@ Requirements:
   appear as non-underscore attributes; they are not part of the API.
 - `linux_keyctl.__version__` is a `str` in `MAJOR.MINOR.PATCH` form: the
   version of the `linux-keyctl` distribution (it MUST match the packaging
-  metadata). It follows §8. The first release is `"1.1.0"`.
+  metadata). It follows §8. The first release is `"1.1.0"`; 1.2.0 added
+  `get_keyring_id` (§7.2).
 
 ---
 
@@ -213,9 +215,9 @@ constants are plain `int`; key types are `bytes`.
 | `KEY_REQKEY_DEFL_GROUP_KEYRING` | `6` |
 | `KEY_REQKEY_DEFL_REQUESTOR_KEYRING` | `7` |
 
-> Note: these are exported but **no function consumes them** in 1.1.0.
-> `set_reqkey_keyring()` is not part of 1.1.0; it MAY be added as an
-> extension (see §8).
+> Note: these are exported but **no function consumes them** (as of
+> 1.2.0). `set_reqkey_keyring()` is not part of the API yet; it MAY be
+> added as an extension (see §8).
 
 ### 4.3 Move flags
 
@@ -299,6 +301,11 @@ class KeyInfo(typing.NamedTuple):
   `move_key(flags)` (C `unsigned int`, `0 … 2**32-1`) MUST raise
   `OverflowError` outside their range. A non-`int` integer argument MUST
   raise `TypeError`.
+- `get_keyring_id(create)` is a flag (C `int`). Any `int`, `bool`
+  included, MUST be accepted and passed as `1` if nonzero, `0` otherwise,
+  never as the value itself: `2**32` would otherwise truncate to `0` and
+  turn "create" into "don't create". A non-`int` (`str`, `None`, `float`,
+  …) MUST raise `TypeError`.
 
 ### 6.2 Error model
 
@@ -504,6 +511,48 @@ functions raise per §6.2 on kernel failure.
 #### `session_to_parent() -> int`
 - C: `keyctl_session_to_parent()`. No arguments. Returns 0. See §6.3.
 
+#### `get_keyring_id(key_id: int, create: bool = False) -> int`
+- C: `keyctl_get_keyring_ID(key_id, create)`, with `create` passed as `0`
+  or `1` (§6.1). Added in 1.2.0.
+- Returns the serial of the key `key_id` names. For a `KEY_SPEC_*` value
+  that is the real serial of the caller's special keyring. Callers need it
+  to compare a special keyring with serials from other calls (e.g.
+  `list_keyring`), to keep naming a keyring after the caller's keyrings
+  change, or to pass it to another process, where the `KEY_SPEC_*` value
+  would name that process's own keyring. An ordinary serial, of any key
+  type, is returned unchanged if the key exists.
+- The caller needs SEARCH permission on the key (`EACCES` otherwise).
+  Without `KEY_POS_SEARCH` the key is not possessed and the `KEY_USR_*`
+  bits apply (§1.3).
+- Side effects, which are the kernel's (`lookup_user_key()` in
+  `security/keys/process_keys.c`) and MUST be passed through, not guarded
+  against:
+  - `create` true creates a missing thread (`_tid`) or process (`_pid`)
+    keyring for the caller.
+  - `KEY_SPEC_SESSION_KEYRING` with `create` true makes the calling
+    process join a new anonymous session keyring (`_ses`) if its session
+    keyring is the user-session keyring, i.e. **replaces** the session
+    keyring, as `join_session_keyring()` would. A process with no session
+    keyring at all gets one installed on any lookup: a new anonymous one
+    with `create`, the user-session keyring without.
+  - The user and user-session keyrings are created on lookup whatever
+    `create` is.
+- Observed on Linux 6.12.117 (x86_64), in a process that had joined a new
+  anonymous session keyring unless stated otherwise:
+
+  | `key_id` | `create` false | `create` true |
+  |---|---|---|
+  | `KEY_SPEC_THREAD_KEYRING`, `KEY_SPEC_PROCESS_KEYRING`, none yet | `ENOKEY` | new `_tid` / `_pid` keyring; later calls return it with either `create` |
+  | `KEY_SPEC_SESSION_KEYRING` | the session keyring (the serial `join_session_keyring` returned) | same |
+  | `KEY_SPEC_SESSION_KEYRING`, after joining the user-session keyring by name | the user-session keyring | a new `_ses` keyring, now the session keyring |
+  | `KEY_SPEC_USER_KEYRING`, `KEY_SPEC_USER_SESSION_KEYRING` | `_uid.<uid>`, `_uid_ses.<uid>` | same |
+  | `KEY_SPEC_GROUP_KEYRING`, `0`, an unknown negative value (`-9`, `-100`) | `EINVAL` | `EINVAL` |
+  | `KEY_SPEC_REQKEY_AUTH_KEY`, `KEY_SPEC_REQUESTOR_KEYRING`, outside a request-key upcall | `ENOKEY` | `ENOKEY` |
+  | Existing key or keyring with SEARCH permission | its serial | its serial |
+  | Serial that does not exist | `ENOKEY` | `ENOKEY` |
+  | Key without SEARCH permission, or no longer possessed | `EACCES` | `EACCES` |
+  | Revoked key / expired key | `EKEYREVOKED` / `EKEYEXPIRED` | same |
+
 ### 7.3 Summary table
 
 | Python | C call (argument order) | Returns |
@@ -527,6 +576,7 @@ functions raise per §6.2 on kernel failure.
 | `move_key(key_id, from_keyring, to_keyring, flags=0)` | `keyctl_move(key_id, from_keyring, to_keyring, flags)` | 0 |
 | `new_keyring(descr, parent)` | `add_key(b'keyring', descr, b'', 0, parent)` | serial |
 | `list_keyring(keyring)` | `keyctl_describe` + `keyctl_read` | generator of `int` |
+| `get_keyring_id(key_id, create=False)` | `keyctl_get_keyring_ID(key_id, 1 if create else 0)` | serial |
 
 ### 7.4 Syscall backend
 
@@ -537,7 +587,7 @@ each one as the system call below.
 |---|---|
 | `add_key`, `new_keyring` | `add_key(type, description, payload, plen, keyring)` |
 | `request_key` | `request_key(type, description, callout_info, dest_keyring)` |
-| everything else | `keyctl(op, arg2, arg3, arg4, arg5)` with `KEYCTL_*` op: `READ`=11, `UPDATE`=2, `DESCRIBE`=6, `SEARCH`=10, `CLEAR`=7, `LINK`=8, `UNLINK`=9, `SETPERM`=5, `SET_TIMEOUT`=15, `REVOKE`=3, `INVALIDATE`=21, `JOIN_SESSION_KEYRING`=1, `SESSION_TO_PARENT`=18, `MOVE`=30 |
+| everything else | `keyctl(op, arg2, arg3, arg4, arg5)` with `KEYCTL_*` op: `READ`=11, `UPDATE`=2, `DESCRIBE`=6, `SEARCH`=10, `CLEAR`=7, `LINK`=8, `UNLINK`=9, `SETPERM`=5, `SET_TIMEOUT`=15, `REVOKE`=3, `INVALIDATE`=21, `JOIN_SESSION_KEYRING`=1, `SESSION_TO_PARENT`=18, `MOVE`=30, `GET_KEYRING_ID`=0 |
 
 libkeyutils's `keyctl_*` wrappers pass their arguments to `keyctl(2)`
 unchanged and in the same order, so the syscall argument order is the C
@@ -588,8 +638,6 @@ the arguments):
   useful candidates:
   - `set_reqkey_keyring(reqkey_defl)` (`KEYCTL_SET_REQKEY_KEYRING` = 14).
     Without it, the exported `KEY_REQKEY_DEFL_*` constants have no use.
-  - `get_keyring_id(key_id, create=False)` (`KEYCTL_GET_KEYRING_ID` = 0),
-    which turns `KEY_SPEC_*` values into real serials.
   - `chown(key_id, uid, gid)` (`KEYCTL_CHOWN` = 4) and `get_security`
     (`KEYCTL_GET_SECURITY` = 17).
   - `capabilities()` (`KEYCTL_CAPABILITIES` = 31), which lets callers detect
@@ -616,7 +664,7 @@ the arguments):
 ## 9. Conformance checklist
 
 - [ ] Distribution `linux-keyctl`, import name `linux_keyctl`; no top-level
-      `keyctl` module installed; GPL-3.0-or-later license; version 1.1.0;
+      `keyctl` module installed; GPL-3.0-or-later license; version 1.2.0;
       `requires-python >= 3.11`; no compiled extension; no runtime
       dependencies beyond the standard library (§2).
 - [ ] Direct syscalls only; `libkeyutils` is never loaded. Syscall numbers
@@ -643,6 +691,9 @@ the arguments):
 - [ ] `list_keyring` is lazy, raises `NotADirectoryError` on non-keyrings,
       and yields native-endian `int` serials.
 - [ ] `new_keyring(d, p) == add_key(d, b'', p, KEY_TYPE_KEYRING)` semantically.
+- [ ] `get_keyring_id` passes `create` as `0`/`1`, rejects a non-`int`
+      `create` with `TypeError`, and passes the kernel's side effects and
+      errors through (§7.2).
 - [ ] No logging/printing; no payload or description in any exception;
       no payload caching (§6.5).
 - [ ] `linux-keyctl`'s own test suite runs on a **real** kernel keyring (the
